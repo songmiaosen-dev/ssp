@@ -1,4 +1,5 @@
 import random
+import re
 import time
 from collections import Counter
 from pathlib import Path
@@ -13,19 +14,65 @@ st.set_page_config(page_title="双色球历史数据分析看板", page_icon="�
 RED_COLS = [f"红球{i}" for i in range(1, 7)]
 DEFAULT_FILE = "双色球历史开奖号码_2003_2026.xlsx"
 CWL_API_URL = "https://www.cwl.gov.cn/cwl_admin/front/cwlkj/search/kjxx/findDrawNotice"
+LOTTERY_500_URL = "https://datachart.500.com/ssq/history/newinc/history.php"
 
 
-def fetch_incremental_ssq(file_path=DEFAULT_FILE, cookie_str=""):
-    """增量抓取福彩官网最新期号并写回本地 Excel（本地无文件时自动全量抓取）"""
-    existing_df = None
-    latest_code = ""
+def fetch_from_500(latest_code=""):
+    """备用数据源：从 500 彩票网一次性拉取历史开奖数据（单次请求，极速且不易触发 403）"""
+    headers = {
+        "User-Agent": (
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+            "AppleWebKit/537.36 (KHTML, like Gecko) "
+            "Chrome/128.0.0.0 Safari/537.36"
+        ),
+        "Referer": "https://datachart.500.com/ssq/history/history.shtml",
+    }
+    start_param = latest_code[-5:] if len(latest_code) >= 5 else "03001"
+    params = {"start": start_param, "end": "99999"}
 
-    if Path(file_path).exists():
-        existing_df = pd.read_excel(file_path, dtype=str)
-        if not existing_df.empty and "期号" in existing_df.columns:
-            existing_df["期号"] = existing_df["期号"].astype(str).str.strip()
-            latest_code = existing_df["期号"].max()
+    resp = requests.get(LOTTERY_500_URL, params=params, headers=headers, timeout=20)
+    resp.raise_for_status()
+    resp.encoding = "gbk"
+    html = resp.text
 
+    rows = re.findall(r'<tr class="t_tr1">(.*?)</tr>', html, re.S)
+    records = []
+    for r in rows:
+        tds = [re.sub(r"<.*?>", "", td).strip() for td in re.findall(r"<td.*?>(.*?)</td>", r, re.S)]
+        if len(tds) < 16:
+            continue
+        raw_code = tds[0].replace(",", "").strip()
+        if not raw_code.isdigit():
+            continue
+        code = ("20" + raw_code) if len(raw_code) == 5 else raw_code
+        if latest_code and code <= latest_code:
+            continue
+
+        reds = [tds[i].zfill(2) for i in range(1, 7)]
+        blue = tds[7].zfill(2)
+        records.append(
+            {
+                "期号": code,
+                "开奖日期": tds[15],
+                "红球1": reds[0],
+                "红球2": reds[1],
+                "红球3": reds[2],
+                "红球4": reds[3],
+                "红球5": reds[4],
+                "红球6": reds[5],
+                "蓝球": blue,
+                "红球完整": ",".join(reds),
+                "一等奖注数": tds[10].replace(",", ""),
+                "一等奖单注奖金(元)": tds[11].replace(",", ""),
+                "总销售额(元)": tds[14].replace(",", ""),
+                "奖池滚存(元)": tds[9].replace(",", ""),
+            }
+        )
+    return records
+
+
+def fetch_from_cwl(latest_code="", cookie_str=""):
+    """主数据源：中国福利彩票官网接口"""
     headers = {
         "User-Agent": (
             "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
@@ -59,12 +106,9 @@ def fetch_incremental_ssq(file_path=DEFAULT_FILE, cookie_str=""):
             "week": "",
             "systemType": "PC",
         }
-        try:
-            resp = session.get(CWL_API_URL, params=params, timeout=15)
-            resp.raise_for_status()
-            data = resp.json()
-        except Exception as e:
-            return 0, latest_code, f"请求福彩官网失败：{e}"
+        resp = session.get(CWL_API_URL, params=params, timeout=15)
+        resp.raise_for_status()
+        data = resp.json()
 
         results = data.get("result", [])
         if not results:
@@ -110,8 +154,39 @@ def fetch_incremental_ssq(file_path=DEFAULT_FILE, cookie_str=""):
         page_no += 1
         time.sleep(0.5)
 
+    return new_records
+
+
+def fetch_incremental_ssq(file_path=DEFAULT_FILE, cookie_str=""):
+    """双数据源自动切换抓取：优先 500 彩票网（云端稳定），失败自动回退福彩官网"""
+    existing_df = None
+    latest_code = ""
+
+    if Path(file_path).exists():
+        existing_df = pd.read_excel(file_path, dtype=str)
+        if not existing_df.empty and "期号" in existing_df.columns:
+            existing_df["期号"] = existing_df["期号"].astype(str).str.strip()
+            latest_code = existing_df["期号"].max()
+
+    new_records = []
+    source_used = ""
+    errors = []
+
+    # 优先使用 500 彩票网（海外云端服务器不易被 403 拦截，且单次请求即可拉取全部历史）
+    try:
+        new_records = fetch_from_500(latest_code)
+        source_used = "500彩票网"
+    except Exception as e1:
+        errors.append(f"500彩票网失败: {e1}")
+        try:
+            new_records = fetch_from_cwl(latest_code, cookie_str)
+            source_used = "福彩官网"
+        except Exception as e2:
+            errors.append(f"福彩官网失败: {e2}")
+            return 0, latest_code, "", "；".join(errors)
+
     if not new_records:
-        return 0, latest_code, None
+        return 0, latest_code, source_used, None
 
     new_df = pd.DataFrame(new_records)
     if existing_df is not None and not existing_df.empty:
@@ -125,7 +200,7 @@ def fetch_incremental_ssq(file_path=DEFAULT_FILE, cookie_str=""):
         .reset_index(drop=True)
     )
     merged_df.to_excel(file_path, index=False, engine="openpyxl")
-    return len(new_records), merged_df["期号"].iloc[-1], None
+    return len(new_records), merged_df["期号"].iloc[-1], source_used, None
 
 
 @st.cache_data
@@ -261,17 +336,20 @@ if "update_msg" in st.session_state:
     msg_type, msg_text = st.session_state.pop("update_msg")
     getattr(st.sidebar, msg_type)(msg_text)
 
-with st.sidebar.expander("高级设置（若官网拦截可填 Cookie）"):
-    custom_cookie = st.text_input("Cookie（可选）", type="password", help="在浏览器 F12 复制 cwl.gov.cn 的 Cookie")
+with st.sidebar.expander("高级设置（备用 Cookie）"):
+    custom_cookie = st.text_input("福彩官网 Cookie（可选）", type="password")
 
 if st.sidebar.button("🔄 一键更新最新开奖数据", use_container_width=True, type="primary"):
-    with st.spinner("正在连接福彩官网增量检查最新期号..."):
-        added, newest_code, err = fetch_incremental_ssq(DEFAULT_FILE, custom_cookie)
+    with st.spinner("正在拉取最新双色球历史开奖数据..."):
+        added, newest_code, source_used, err = fetch_incremental_ssq(DEFAULT_FILE, custom_cookie)
     if err:
         st.sidebar.error(err)
     elif added > 0:
         load_data.clear()
-        st.session_state["update_msg"] = ("success", f"更新成功！新增 {added} 期，当前最新期号：{newest_code}")
+        st.session_state["update_msg"] = (
+            "success",
+            f"更新成功（数据源：{source_used}）！新增 {added} 期，当前最新期号：{newest_code}",
+        )
         st.rerun()
     else:
         st.sidebar.info(f"当前已是最新数据（最新期号：{newest_code}），无需更新。")
